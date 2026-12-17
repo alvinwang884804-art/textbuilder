@@ -1,0 +1,1 @@
+{"description":"Text a number, get a build plan by SMS — Linq + Nebius Token Factory open models","engines":{"node":">=18"},"main":"server.js","name":"textbuilder","scripts":{"start":"node server.js"},"version":"1.0.0"}
