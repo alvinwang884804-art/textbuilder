@@ -9,6 +9,40 @@
 const NEBIUS_BASE = 'https://api.tokenfactory.nebius.com/v1';
 const DEFAULT_MODEL = 'meta-llama/Llama-3.3-70B-Instruct';
 const OPT_OUT = new Set(['STOP', 'UNSUBSCRIBE', 'OPTOUT', 'CANCEL', 'END', 'QUIT']);
+const AGENT_NUMBER = '+14157699756';
+// Redacted 5-turn mirror for the Linq judge check (GET /api/turns).
+// Persisted in Cloudflare KV (binding TURNS_KV) so a turn recorded by the
+// webhook isolate is visible to a later GET on another isolate; falls back
+// to in-memory when the binding is absent. Holds no phone numbers or emails.
+const TURNS = [];
+const TURNS_KEY = 'turns:last5';
+function redact(t) {
+  return String(t || '')
+    .replace(/[\w.+-]+@[\w-]+\.[\w.]+/g, '[email]')
+    .replace(/\+?\d[\d\s().-]{7,}\d/g, '[number]')
+    .slice(0, 280);
+}
+async function recordTurn(env, channel, inbound, outbound) {
+  const turn = { at: new Date().toISOString(), channel, inbound: redact(inbound), outbound: redact(outbound) };
+  TURNS.push(turn);
+  while (TURNS.length > 5) TURNS.shift();
+  if (env && env.TURNS_KV) {
+    try {
+      const prev = JSON.parse((await env.TURNS_KV.get(TURNS_KEY)) || '[]');
+      const next = [...(Array.isArray(prev) ? prev : []), turn].slice(-5);
+      await env.TURNS_KV.put(TURNS_KEY, JSON.stringify(next));
+    } catch (e) { /* mirror is best-effort; never break messaging */ }
+  }
+}
+async function readTurns(env) {
+  if (env && env.TURNS_KV) {
+    try {
+      const stored = JSON.parse((await env.TURNS_KV.get(TURNS_KEY)) || '[]');
+      if (Array.isArray(stored) && stored.length) return stored.slice(-5);
+    } catch (e) { /* fall through to memory */ }
+  }
+  return TURNS.slice(-5);
+}
 
 function localPlan(q) {
   return [
@@ -105,6 +139,7 @@ pre{white-space:pre-wrap;background:#fff;border:1px solid #e5ddd0;border-radius:
 <h1>TextBuilder</h1>
 <p>Text a phone number, get a concise AI answer or step-by-step build plan back by message. No app install, no login wall — built for builders and creators.</p>
 <p class="badge" id="badge">model: ${model} · latency: —</p>
+<p><a href="sms:${AGENT_NUMBER}?&body=START" style="display:inline-block;background:#C96F4A;color:#fff;padding:.8rem 1.4rem;border-radius:8px;text-decoration:none;font-weight:600">Text START to +1 (415) 769-9756</a></p>
 <p>Try the same brain here:</p>
 <input id="q" placeholder="e.g. I want to build a habit tracker this weekend">
 <button onclick="go()">Get my plan</button>
@@ -129,13 +164,18 @@ export default {
       if (url.pathname === '/' && req.method === 'GET') {
         return new Response(page(model), { headers: { 'Content-Type': 'text/html; charset=utf-8' } });
       }
-      if (url.pathname === '/healthz') {
+      if (url.pathname === '/healthz' || url.pathname === '/api/health') {
         return Response.json({ ok: true, model, live_inference: Boolean(env.NEBIUS_API_KEY), messaging: Boolean(env.LINQ_API_KEY) });
       }
-      if (url.pathname === '/api/chat' && req.method === 'POST') {
-        const { q } = await req.json().catch(() => ({}));
-        const out = await askModel(env, String(q || 'Build something useful').slice(0, 500));
+      if ((url.pathname === '/api/chat' || url.pathname === '/api/brain') && req.method === 'POST') {
+        const body = await req.json().catch(() => ({}));
+        const q = body.q || body.message || body.text || 'Build something useful';
+        const out = await askModel(env, String(q).slice(0, 500));
+        await recordTurn(env, 'web', q, out.text);
         return Response.json(out);
+      }
+      if (url.pathname === '/api/turns' && req.method === 'GET') {
+        return Response.json({ turns: await readTurns(env) });
       }
       if (url.pathname === '/webhook/linq' && req.method === 'POST') {
         const raw = await req.text();
@@ -155,6 +195,7 @@ export default {
           if (from && text && !optedOut && health !== 'OPTED_OUT') {
             ctx.waitUntil((async () => {
               const out = await askModel(env, text.slice(0, 500));
+              await recordTurn(env, 'linq', text, out.text);
               await sendMessage(env, from, out.text);
             })());
           }
