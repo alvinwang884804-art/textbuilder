@@ -55,9 +55,31 @@ function localPlan(q) {
   ].join('\n');
 }
 
+// Feedback v2: generic prompts get one context follow-up before generating.
+function isGeneric(q) {
+  const words = String(q).trim().split(/\s+/).filter(Boolean);
+  return words.length <= 6 && !/(stack|budget|weekend|hour|day|week|react|python|swift|kotlin|flutter|node|ios|android)/i.test(q);
+}
+const CONTEXT_Q = 'Quick context so your plan is tailored, not generic: what stack do you use, and how much time do you have (e.g. "React, this weekend")? Reply with that and I will build your plan.';
+
 async function askModel(env, q) {
   const model = env.NEBIUS_MODEL || DEFAULT_MODEL;
   const t0 = Date.now();
+  if (!env.NEBIUS_API_KEY && env.AI) {
+    // Free live inference fallback (Cloudflare Workers AI) until Nebius key is set.
+    try {
+      const cfModel = '@cf/meta/llama-3.3-70b-instruct-fp8-fast';
+      const out = await env.AI.run(cfModel, {
+        messages: [
+          { role: 'system', content: 'You are TextBuilder. Reply with a concise, specific, step-by-step build plan (max 120 words) a solo builder can act on today. Plain text, numbered steps, tailored to the exact idea asked. No generic filler.' },
+          { role: 'user', content: q },
+        ],
+        max_tokens: 300,
+      });
+      const text = out?.response;
+      if (text) return { text, model: cfModel + ' (Workers AI)', latency_ms: Date.now() - t0, live: true };
+    } catch (e) { /* fall through to demo */ }
+  }
   if (!env.NEBIUS_API_KEY) {
     return { text: localPlan(q), model: model + ' (demo mode)', latency_ms: Date.now() - t0, live: false };
   }
@@ -145,13 +167,17 @@ pre{white-space:pre-wrap;background:#fff;border:1px solid #e5ddd0;border-radius:
 <button onclick="go()">Get my plan</button>
 <pre id="out">Your plan will appear here.</pre>
 <script>
+let pendingQ=null;
 async function go(){
-  const q=document.getElementById('q').value.trim(); if(!q) return;
+  const v=document.getElementById('q').value.trim(); if(!v) return;
   document.getElementById('out').textContent='Thinking…';
-  const r=await fetch('/api/chat',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({q})});
+  const payload=pendingQ?{q:pendingQ,context:v}:{q:v};
+  const r=await fetch('/api/chat',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
   const d=await r.json();
   document.getElementById('out').textContent=d.text;
   document.getElementById('badge').textContent='model: '+d.model+' · latency: '+d.latency_ms+' ms';
+  if(d.needs_context){pendingQ=v;document.getElementById('q').value='';document.getElementById('q').placeholder='e.g. React, this weekend';}
+  else pendingQ=null;
 }
 </script></main></body></html>`;
 }
@@ -165,12 +191,18 @@ export default {
         return new Response(page(model), { headers: { 'Content-Type': 'text/html; charset=utf-8' } });
       }
       if (url.pathname === '/healthz' || url.pathname === '/api/health') {
-        return Response.json({ ok: true, model, live_inference: Boolean(env.NEBIUS_API_KEY), messaging: Boolean(env.LINQ_API_KEY) });
+        return Response.json({ ok: true, model, live_inference: Boolean(env.NEBIUS_API_KEY || env.AI), messaging: Boolean(env.LINQ_API_KEY) });
       }
       if ((url.pathname === '/api/chat' || url.pathname === '/api/brain') && req.method === 'POST') {
         const body = await req.json().catch(() => ({}));
         const q = body.q || body.message || body.text || 'Build something useful';
-        const out = await askModel(env, String(q).slice(0, 500));
+        if (isGeneric(q) && !body.context) {
+          const out = { text: CONTEXT_Q, model: 'context follow-up', latency_ms: 0, live: true, needs_context: true };
+          await recordTurn(env, 'web', q, out.text);
+          return Response.json(out);
+        }
+        const fullQ = body.context ? `${q} (context: ${String(body.context).slice(0, 200)})` : q;
+        const out = await askModel(env, String(fullQ).slice(0, 500));
         await recordTurn(env, 'web', q, out.text);
         return Response.json(out);
       }
@@ -194,9 +226,22 @@ export default {
           const optedOut = OPT_OUT.has(text.toUpperCase()) || /^opt[ -]?out$/i.test(text);
           if (from && text && !optedOut && health !== 'OPTED_OUT') {
             ctx.waitUntil((async () => {
-              const out = await askModel(env, text.slice(0, 500));
-              await recordTurn(env, 'linq', text, out.text);
-              await sendMessage(env, from, out.text);
+              const pendingKey = 'pending:' + from;
+              let reply;
+              const pending = env.TURNS_KV ? await env.TURNS_KV.get(pendingKey).catch(() => null) : null;
+              if (pending) {
+                await env.TURNS_KV.delete(pendingKey).catch(() => {});
+                const out = await askModel(env, `${pending} (context: ${text.slice(0, 200)})`);
+                reply = out.text;
+              } else if (isGeneric(text) && !/^start$/i.test(text)) {
+                if (env.TURNS_KV) await env.TURNS_KV.put(pendingKey, text.slice(0, 500), { expirationTtl: 3600 }).catch(() => {});
+                reply = CONTEXT_Q;
+              } else {
+                const out = await askModel(env, text.slice(0, 500));
+                reply = out.text;
+              }
+              await recordTurn(env, 'linq', text, reply);
+              await sendMessage(env, from, reply);
             })());
           }
         }
